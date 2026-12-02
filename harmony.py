@@ -1602,12 +1602,13 @@ def fused_verdict(F, spec0, evs, inputs, dur):
     return v
 
 
-def mixolydian_home(events, home, bass=None):
+def mixolydian_home(events, home, bass=None, *, sections=()):
     """Check chord function after the 24-key vote, using the same decoded chords.
 
     A borrowed flat VII or a secondary dominant alone is common in major.
     Require a recurring flat VII, a substantially leading major tonic, and
     repeated returns to it. Keep the bar higher when only the mode changes.
+    Sections allow the parent's fifth to qualify on repeated bass anchors.
     """
     tonic, mode = home
     chords = [e for e in events if e["root"] is not None and not e.get("band_out")]
@@ -1657,7 +1658,25 @@ def mixolydian_home(events, home, bass=None):
                 opens and major_time[root] >= 1.5 * root_time[fourth]
                 and sum(a in flat_events and on_tonic(b) for a, b in pairs) >= 3):
             return root, "mixolydian"
+        if opens and sections and recurring_bass_home(chords, sections, bass, root):
+            return root, "mixolydian"
     return None
+
+
+def recurring_bass_home(chords, sections, bass, root):
+    """The same chord and bass must anchor the opening and a later section."""
+    def anchors(chord, section):
+        start = round(max(chord["t0"], section["start"]) * FPS)
+        end = round(min(chord["t1"], section["end"]) * FPS)
+        half = .5 * (section["end"] - section["start"]) * FPS
+        if end - start <= half:
+            return False
+        return np.count_nonzero((bass["pc"][start:end] == root) & (bass["rel"][start:end] >= BASS_MIN_REL)) > half
+
+    return bass is not None and anchors(chords[0], sections[0]) and any(
+        anchors(chord, section)
+        for chord in chords[1:] if chord["root"] == root and cls(chord["q"]) == "M"
+        for section in sections[1:])
 
 
 def modal_bass_home(bass, root):
@@ -1914,6 +1933,7 @@ def resolve_home(F, dur, notes, inputs=None):
     home the roman numerals are read against; `verdict` (keyfuse.verdict) is the claim every card line quotes: the key
     signature and the tonic as two parts, from spectral / CNN / chords / bass / melody / cadence voters."""
     import librosa
+    import keyfuse as KF
     kinfo = M.analyze_key(F["chroma"], dur)
     spec0 = dict(kinfo)
     tempo, beats = librosa.beat.beat_track(onset_envelope=F["oenv"], sr=SR, hop_length=HOP)
@@ -1943,26 +1963,38 @@ def resolve_home(F, dur, notes, inputs=None):
         if M._area(KEYN_INDEX(glob)) != M._area(KEYN_INDEX(parse_key(spec0["key"]))):
             kinfo.pop("changes", None)
     kinfo = M.dominant_pull(kinfo, F["chroma"], dur, glob)
-    modal = mixolydian_home(evs, glob, F.get("bass_trk")) if verdict.get("key") else None
+    bass = F.get("bass_trk")
+    modal = mixolydian_home(evs, glob, bass) if verdict.get("key") else None
     blues = None if modal else blues_rock_home(
-        evs, glob, verdict, F["chroma"], F.get("bass_trk"), kinfo.get("changes"))
-    if modal:
-        import keyfuse as KF
-        glob = modal
+        evs, glob, verdict, F["chroma"], bass, kinfo.get("changes"))
+    alternative = None
+    if not (modal or blues) and bass is not None and glob[1] == "major" and verdict.get("key"):
+        fifth = KF.key_name((glob[0] + 7) % 12)
+        voters = verdict["voters"]
+        if voters.get("spectral") == voters.get("bass") == fifth:
+            # Repeated section anchors add a tonic reading while the fused
+            # major signature and its conventional tonic remain plausible.
+            alternative = mixolydian_home(evs, glob, bass, sections=sections_from_cache(F, dur))
+    if modal or alternative:
+        glob = modal or alternative
         name = key_label(glob)
         parent = (glob[0] + 5) % 12
         letter, alteration = KF.spell_pitch((glob[0] + 10) % 12, KF.key_short(parent))
         flat7 = letter + {-1: "♭", 0: "", 1: "♯"}[alteration]
         # These scores describe the original 24-key vote, with no modal option.
         verdict["major_minor_vote"] = {field: verdict.pop(field) for field in ("p", "top2", "sig_p", "relation")}
-        verdict.update(state="clear", key=name, working=name, signature=KF.sig_text(parent),
-                       line=f"{name} ({KF.key_name(parent)}'s notes, ♭7 = {flat7})",
-                       votes_line=verdict.get("votes"))
-        log(f"chord returns support {name}; reading numerals against that home")
+        line = f"{name} ({KF.key_name(parent)}'s notes, ♭7 = {flat7})"
+        if alternative:
+            line += f" · tonic unclear, with {KF.key_short(parent)} as the other reading"
+        verdict.update(state="tonic" if alternative else "clear", key=None if alternative else name,
+                       working=name, signature=KF.sig_text(parent), line=line, votes_line=verdict.get("votes"))
+        if alternative:
+            log(f"section anchors support {name} as a competing home")
+        else:
+            log(f"chord returns support {name}; reading numerals against that home")
         kinfo["key"] = name
         swapped = True
     elif blues:
-        import keyfuse as KF
         root, other = blues
         name = key_label((root, "blues-rock"))
         tonic = name.split()[0]
@@ -2072,8 +2104,10 @@ def late_key_areas(scan, kinfo, F, evs, dur, home):
     scan.pop("late_runs")
     if claims:
         scan["claims"] = claims
-        areas = [dict(at=c["at"], from_key=c["from_key"], to=c["to"], range=c["range"]) for c in claims]
-        kinfo = dict(kinfo, changes=kinfo.get("changes", []) + areas)
+        areas = [dict(at=c["at"], from_key=c["from_key"], to=c["to"], range=c["range"])
+                 for c in claims if not c.get("tonic_only")]
+        if areas:
+            kinfo = dict(kinfo, changes=kinfo.get("changes", []) + areas)
     return scan, kinfo
 
 

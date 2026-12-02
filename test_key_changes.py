@@ -140,6 +140,40 @@ class KeyChangesTests(unittest.TestCase):
                                      chords, 100, home)
         self.assertEqual(K.lines(relative), [])
 
+    def test_terminal_semitone_names_supported_centres_without_assigning_a_mode(self):
+        import numpy as np
+        import harmony as H
+
+        # A moderate ending run spans under 30 seconds and labels the
+        # collections a fifth below the centres heard in the chords.
+        rows = run(130, 'Eb major') + [row(145, 'Eb major'), row(150, 'Eb major', .61)]
+        rows += [row(t, 'Eb major', .45) for t in range(155, 185, 5)]
+        rows += [row(t, 'E major', .74) for t in (185, 190, 192.88)]
+        scan = K.analyze_rows(rows, include_late=True)
+        self.assertEqual(K.lines(scan), [])
+        duration = rows[-1]['end']
+        edge = round(186 * H.FPS)
+        chroma = np.full((12, round(duration * H.FPS) + 1), .1)
+        for key, root, window in (('Eb major', 10, slice(0, edge)), ('E major', 11, slice(edge, None))):
+            chroma[list(K._scale(K.canonical(key))), window] = .7
+            chroma[root, window] = 1
+        data = {'chroma': chroma, 'rms_db': np.full(chroma.shape[1], -20)}
+        chords = [dict(t0=a, t1=b, root=root, q=quality) for a, b, root, quality in (
+            (166, 175, 5, 'min7'), (175, 177, 3, 'maj7'), (177, 186, 10, 'maj'),
+            (186, 188, 4, 'dom7'), (188, 190, 6, 'min'), (190, 199, 4, 'maj'), (199, duration, 11, 'min'))]
+        home = (3, 'major')
+        for working in (home, (10, 'mixolydian')):
+            with self.subTest(working=working):
+                result, areas = H.late_key_areas(scan, {}, data, chords, duration, working)
+                self.assertEqual(K.lines(result), ['KEY CHANGES: Bb → B, somewhere 3:03–3:09 (up a semitone)'])
+                self.assertEqual(H.key_spans(areas, working), [(0., working)])
+        returned = chroma.copy()
+        returned[:, round(199 * H.FPS):] = chroma[:, :1]
+        for feature, events in ((dict(data, chroma=returned), chords),
+                                (data, chords[:3] + [dict(t0=186, t1=duration, root=11, q='min')])):
+            result, _ = H.late_key_areas(scan, {}, feature, events, duration, home)
+            self.assertEqual(K.lines(result), [])
+
     def test_range_includes_whole_last_old_and_first_new_crop(self):
         result = K.analyze_rows(fixture())
         self.assertEqual(len(result['claims']), 1)

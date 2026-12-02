@@ -98,6 +98,43 @@ class MixolydianTests(unittest.TestCase):
         self.assertEqual([H.label(e, [(0, home)]) for e in decoded[:3]], ['I7', '♭VII', 'IV'])
         decode.assert_called_once()
 
+    def test_repeated_bass_anchored_sections_support_a_competing_modal_home(self):
+        events = chord_events((10, 'maj7', 25), (3, 'maj', 8), (8, 'maj7', 6),
+                              (5, 'min7', 6), (3, 'maj7', 10), (10, 'maj7', 26),
+                              *[(3, 'maj', 6), (10, 'maj', 2), (8, 'maj', 5), (5, 'min7', 4)] * 3,
+                              (11, 'min', 13))
+        dur = events[-1]['t1']
+        sections = [dict(start=a, end=b) for a, b in zip((0, 25, 58, 81), (25, 58, 81, dur))]
+        pc = np.full(round(dur * H.FPS), 3)
+        for a, b in ((0, 25), (55, 81)):
+            pc[round(a * H.FPS):round(b * H.FPS)] = 10
+        pc[::3] = -1
+        bass = dict(pc=pc, rel=np.ones(len(pc)))
+        voters = dict(spectral=vote(10), bass=vote(10), cnn=vote(3), chords=vote(3), cadence=vote(3))
+        with (patch.object(H.M, 'analyze_key', return_value={'key': 'Eb major'}),
+              patch('librosa.beat.beat_track', return_value=(117, [])),
+              patch.object(H, 'decode_chords', return_value=events),
+              patch.object(H, 'fused_verdict', side_effect=lambda *args: K.verdict(voters)),
+              patch.object(H, 'sections_from_cache', return_value=sections)):
+            features = {'chroma': None, 'oenv': [], 'bass_trk': bass}
+            _, home, _, _, _, _, verdict = H.resolve_home(features, dur, [])
+            self.assertEqual(home, (10, 'mixolydian'))
+            self.assertEqual((verdict['state'], verdict['key']), ('tonic', None))
+            self.assertEqual(verdict['line'],
+                             "Bb mixolydian (Eb major's notes, ♭7 = A♭) · tonic unclear, with Eb as the other reading")
+            self.assertEqual(verdict['voters']['bass'], 'Bb major')
+            self.assertEqual(H.label(events[0], [(0, home)]), 'Imaj7')
+
+            # The same prominent opening chord is insufficient without a bass-backed reprise.
+            reprise = slice(round(55 * H.FPS), round(81 * H.FPS))
+            pc[reprise] = 3
+            self.assertEqual(H.resolve_home(features, dur, [])[1], (3, 'major'))
+
+            # Both bass anchors can still have ordinary dominant function.
+            pc[reprise] = 10
+            events[0]['q'] = events[5]['q'] = 'dom7'
+            self.assertEqual(H.resolve_home(features, dur, [])[1], (3, 'major'))
+
     def test_repeated_secondary_dominant_stays_major(self):
         events = chord_events(*[(9, 'dom7', 10), (2, 'maj', 5), (7, 'maj', 3)] * 4,
                               (2, 'maj', 5))

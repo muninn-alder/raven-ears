@@ -276,16 +276,20 @@ def _relative(key):
     return ((root + 3) % 12, 'major') if mode == 'minor' else ((root - 3) % 12, 'minor')
 
 
+def _root_time(chords, root, start, end, qualities=None):
+    return sum(max(0., min(end, chord['t1']) - max(start, chord['t0']))
+               for chord in chords if chord['root'] == root and (qualities is None or chord['q'] in qualities))
+
+
 def _tonic_time(chords, key, start, end):
     root, mode = key
     qualities = ('maj', 'maj7') if mode == 'major' else ('min', 'min7')
-    return sum(max(0., min(end, chord['t1']) - max(start, chord['t0']))
-               for chord in chords if chord['root'] == root and chord['q'] in qualities)
+    return _root_time(chords, root, start, end, qualities)
 
 
-def _other_scale_roots(chords, key, start, end):
-    other = _scale(key) - {key[0]}
-    return {c['root'] for c in chords if c['root'] in other
+def _scale_roots(chords, key, start, end):
+    scale = _scale(key)
+    return {c['root'] for c in chords if c['root'] in scale
             and min(end, c['t1']) - max(start, c['t0']) >= 1}
 
 
@@ -318,12 +322,38 @@ def _signature_edge(prefix, fps, source, target, stop):
     return at, swing, share
 
 
+def _late_claim(from_key, to_key, name, at, end):
+    # The best 10-second contrast gives an internal alignment for chords.
+    # Keep a symmetric tolerance for the transition in the printed range.
+    return dict(from_key=from_key, to=to_key, move=name, at=at, range=[at - 3, at + 3],
+                source_support=[at - 10, at - 3], destination_support=[at + 3, end], method='late signature')
+
+
+def _fifth_centred_lift(prefix, fps, chords, home, a, b, at, end):
+    # The major crop labels can name the pitch collections while the
+    # local centres are a fifth above them. Check both sides independently.
+    old, new = (a[0] + 7) % 12, (b[0] + 7) % 12
+    if home not in (a, (old, 'major'), (old, 'mixolydian')):
+        return []
+    mid = (at + end) / 2
+    for root, start, stop in ((old, at - 10, at), (new, at, mid), (new, mid, end)):
+        energy = prefix[:, round(stop * fps)] - prefix[:, round(start * fps)]
+        if any(energy[root] <= energy[p] for p in range(12) if p != root):
+            return []
+    if (_root_time(chords, old, at - 10, at) < 3 or _root_time(chords, new, at, end) < 3
+            or len(_scale_roots(chords, b, at, end) - {new}) < 2):
+        return []
+    from_note, to_note = (next(k.split()[0] for k in KEYS if canonical(k) == (root, 'major'))
+                          for root in (old, new))
+    return [dict(_late_claim(from_note, to_note, 'up a semitone', at, end), tonic_only=True)]
+
+
 def late_signature_changes(result, chroma, rms_db, chords, fps, duration, areas, home):
     """Cross-check ending crop candidates against continuous harmony evidence."""
     import numpy as np
 
     runs = result.get('late_runs') or []
-    if len(runs) < 2 or runs[-1]['end'] < duration - 8 or home[1] not in ('major', 'minor'):
+    if len(runs) < 2 or runs[-1]['end'] < duration - 8 or home[1] not in ('major', 'minor', 'mixolydian'):
         return []
     n = min(chroma.shape[1], len(rms_db))
     if not n:
@@ -333,11 +363,17 @@ def late_signature_changes(result, chroma, rms_db, chords, fps, duration, areas,
         return []
     end = min(duration, (audible[-1] + 1) / fps)
     prefix = np.pad(np.cumsum(chroma[:, :n], axis=1, dtype=float), ((0, 0), (1, 0)))
-    changes = []
+    changes, ending_lift = [], []
     established = areas[-1] if areas else None
     for source, target in reversed(list(zip(runs, runs[1:]))):
-        if (not 0 < target['start'] - source['last_start'] <= 30
-                or target['start'] < duration * 2 / 3):
+        a, b = canonical(source['key']), canonical(target['key'])
+        gap = target['start'] - source['last_start']
+        close = 0 < gap <= 30
+        # Allow one extra hop between runs for this terminal lift. The
+        # continuous chroma still has to support the edge and both centres.
+        check_fifths = (not changes and not established and a[1] == b[1] == 'major'
+                        and (b[0] - a[0]) % 12 == 1 and 0 < gap <= 35)
+        if not (close or check_fifths) or target['start'] < duration * 2 / 3:
             break
         edge = _signature_edge(prefix, fps, source, target, end)
         if edge is None:
@@ -346,7 +382,10 @@ def late_signature_changes(result, chroma, rms_db, chords, fps, duration, areas,
         if (end - at < 14 or (established and at <= established['at'] + 15)
                 or min(share(at, (at + end) / 2), share((at + end) / 2, end)) < .08):
             break
-        a, b = canonical(source['key']), canonical(target['key'])
+        if check_fifths and swing >= .30:
+            ending_lift = _fifth_centred_lift(prefix, fps, chords, home, a, b, at, end)
+        if not close or home[1] == 'mixolydian':
+            break
         relative_a, relative_b = _relative(a), _relative(b)
         tonic_before = _tonic_time(chords, a, at - 20, at)
         tonic_after = _tonic_time(chords, b, at, end)
@@ -362,19 +401,15 @@ def late_signature_changes(result, chroma, rms_db, chords, fps, duration, areas,
             tonic_before, tonic_after = relative_before, relative_after
         if (a[1] != b[1] or (changes and b != canonical(changes[-1][1]['from_key']))
                 or tonic_after < 3 or (tonic_before < 3 and not established)
-                or len(_other_scale_roots(chords, b, at, end)) < 2):
+                or len(_scale_roots(chords, b, at, end) - {b[0]}) < 2):
             break
         name, allowed = move(from_key, to_key)
         if not allowed:
             break
-        # The best 10-second contrast gives an internal alignment for chords.
-        # Keep a symmetric tolerance for the transition in the printed range.
-        changes.append((swing, dict(from_key=from_key, to=to_key, move=name, at=at,
-                                    range=[at - 3, at + 3], source_support=[at - 10, at - 3],
-                                    destination_support=[at + 3, end], method='late signature')))
+        changes.append((swing, _late_claim(from_key, to_key, name, at, end)))
         end = at
     if len(changes) == 1 and changes[0][0] < .30:
-        return []
+        return ending_lift
     changes = [claim for _, claim in reversed(changes)]
     if changes:
         source = canonical(changes[0]['from_key'])
@@ -383,8 +418,8 @@ def late_signature_changes(result, chroma, rms_db, chords, fps, duration, areas,
             if source != canonical(established['to']):
                 return []
         elif _scale(source) != _scale(home):
-            return []
-    return changes
+            return ending_lift
+    return changes or ending_lift
 
 
 def clock_range(bounds):
